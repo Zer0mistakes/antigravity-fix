@@ -20,6 +20,16 @@ $AntigravityExe = Join-Path $InstallDir "Antigravity.exe"
 $SettingsDir = Join-Path $env:APPDATA "Antigravity\User"
 $SettingsPath = Join-Path $SettingsDir "settings.json"
 
+function Test-IsAdmin {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
 function Test-TcpPort {
     param(
         [string]$HostName,
@@ -88,6 +98,38 @@ function Test-GoogleOAuth {
     }
 }
 
+function Test-CurlOAuth {
+    param(
+        [string]$ProxyUrl = $null,
+        [switch]$IPv4Only
+    )
+    $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if (-not $curlCmd) {
+        return $null
+    }
+    $tmpOut = Join-Path $env:TEMP ("ag_curl_" + [Guid]::NewGuid().ToString("N") + ".tmp")
+    try {
+        $args = @("-s", "-o", $tmpOut, "-w", "HTTP %{http_code} | IP %{remote_ip}", "-X", "POST", "--max-time", "8")
+        if ($IPv4Only) {
+            $args += "-4"
+        }
+        if ($ProxyUrl) {
+            $args += @("-x", $ProxyUrl)
+        } else {
+            $args += @("--noproxy", "*")
+        }
+        $args += "https://oauth2.googleapis.com/token"
+        $out = & curl.exe @args 2>&1
+        return ($out -join " ").Trim()
+    } catch {
+        return "curl error: $($_.Exception.Message)"
+    } finally {
+        if (Test-Path $tmpOut) {
+            Remove-Item -Path $tmpOut -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Broadcast-EnvironmentChange {
     try {
         if (-not ("Win32.NativeMethods" -as [type])) {
@@ -135,6 +177,61 @@ function Write-SettingsFile {
     [System.IO.File]::WriteAllText($Path, $JsonContent, $utf8NoBom)
 }
 
+function Get-OfficialInstallerUrl {
+    param(
+        [string]$Arch,
+        [string]$ProxyUrl = $null
+    )
+    $fallbackUrls = @{
+        "x64"   = "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/windows-x64/Antigravity-x64.exe"
+        "arm64" = "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/windows-arm/Antigravity-arm64.exe"
+    }
+
+    try {
+        $apiParams = @{
+            Uri             = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/g/Google/Antigravity"
+            Headers         = @{ "User-Agent" = "antigravity-fix-script" }
+            UseBasicParsing = $true
+            TimeoutSec      = 10
+        }
+        if ($ProxyUrl) { $apiParams["Proxy"] = $ProxyUrl }
+
+        $listResp = Invoke-WebRequest @apiParams
+        $items = $listResp.Content | ConvertFrom-Json
+        $versions = @()
+        foreach ($item in $items) {
+            if ($item.name -match '^\d+\.\d+\.\d+$') {
+                $versions += [PSCustomObject]@{
+                    Raw = $item.name
+                    Ver = [version]$item.name
+                }
+            }
+        }
+        if ($versions.Count -gt 0) {
+            $latest = ($versions | Sort-Object Ver -Descending | Select-Object -First 1).Raw
+            $yamlUrl = "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/g/Google/Antigravity/${latest}/Google.Antigravity.installer.yaml"
+            $yamlParams = @{
+                Uri             = $yamlUrl
+                UseBasicParsing = $true
+                TimeoutSec      = 10
+            }
+            if ($ProxyUrl) { $yamlParams["Proxy"] = $ProxyUrl }
+            $yamlResp = Invoke-WebRequest @yamlParams
+            $pattern = "https://storage\.googleapis\.com/antigravity-public/[^\s`"']+?Antigravity-${Arch}\.exe"
+            if ($yamlResp.Content -match $pattern) {
+                Write-Host "Найдена актуальная версия в официальном winget-pkgs: $latest ($Arch)" -ForegroundColor Green
+                return $Matches[0]
+            }
+        }
+    } catch {
+        Write-Host "Не удалось получить свежий манифест с GitHub, использую проверенную ссылку 2.39.0..." -ForegroundColor DarkGray
+    }
+
+    return $fallbackUrls[$Arch]
+}
+
+$isAdmin = Test-IsAdmin
+
 Write-Host "=== 1. Остановка процессов Antigravity ===" -ForegroundColor Cyan
 Get-Process | Where-Object {
     $_.ProcessName -match "Antigravity|language_server" -or
@@ -142,14 +239,38 @@ Get-Process | Where-Object {
 } | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
 
-Write-Host "=== 2. Проверка локальных портов прокси ===" -ForegroundColor Cyan
+Write-Host "=== 2. Расширенная диагностика сети, прокси, DNS и hosts ===" -ForegroundColor Cyan
 $httpAlive = Test-TcpPort -HostName $ProxyHost -Port $HttpProxyPort
 $socksAlive = Test-TcpPort -HostName $ProxyHost -Port $SocksProxyPort
 
 Write-Host ("HTTP  {0}:{1} -> {2}" -f $ProxyHost, $HttpProxyPort, $(if ($httpAlive) { "ОТКРЫТ" } else { "НЕ ДОСТУПЕН" }))
 Write-Host ("SOCKS {0}:{1} -> {2}" -f $ProxyHost, $SocksProxyPort, $(if ($socksAlive) { "ОТКРЫТ" } else { "НЕ ДОСТУПЕН" }))
 
-Write-Host "=== 3. Проверка системного прокси Windows ===" -ForegroundColor Cyan
+$envNames = @("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+$hasMachineProxy = $false
+foreach ($scope in @("User", "Machine")) {
+    foreach ($name in $envNames) {
+        $val = [Environment]::GetEnvironmentVariable($name, $scope)
+        if ($val) {
+            Write-Host "Переменная [$scope] $name = $val" -ForegroundColor Yellow
+            if ($scope -eq "Machine" -and $name -ne "NO_PROXY") {
+                $hasMachineProxy = $true
+            }
+        }
+    }
+}
+
+if ($hasMachineProxy) {
+    if ($isAdmin) {
+        Write-Host "Найдены системные [Machine] прокси-переменные — очищаю..." -ForegroundColor Yellow
+        foreach ($name in @("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")) {
+            [Environment]::SetEnvironmentVariable($name, $null, "Machine")
+        }
+    } else {
+        Write-Host "ВНИМАНИЕ: найдены системные [Machine] прокси-переменные! Для их удаления запустите PowerShell от имени администратора." -ForegroundColor Red
+    }
+}
+
 $inetKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 if (Test-Path $inetKey) {
     $inetProps = Get-ItemProperty -Path $inetKey -ErrorAction SilentlyContinue
@@ -185,19 +306,73 @@ if (Test-Path $inetKey) {
     } else {
         Write-Host "Системный прокси Windows выключен."
     }
+
+    if ($inetProps.AutoConfigURL) {
+        $pacUrl = [string]$inetProps.AutoConfigURL
+        Write-Host "Найден AutoConfigURL (PAC): $pacUrl" -ForegroundColor Yellow
+        try {
+            $pacResp = Invoke-WebRequest -Uri $pacUrl -UseBasicParsing -TimeoutSec 5
+            Write-Host "PAC-скрипт доступен (HTTP $($pacResp.StatusCode))." -ForegroundColor DarkGray
+        } catch {
+            Write-Host "AutoConfigURL ($pacUrl) не отвечает — удаляю битую PAC-настройку..." -ForegroundColor Yellow
+            Remove-ItemProperty -Path $inetKey -Name AutoConfigURL -ErrorAction SilentlyContinue
+        }
+    }
 }
 
-Write-Host "=== 4. Тест доступа к Google OAuth (норма = 400) ===" -ForegroundColor Cyan
+$winHttpRaw = (& netsh winhttp show proxy 2>&1) -join "`n"
+if ($winHttpRaw -match "Direct access|Прямой доступ") {
+    Write-Host "WinHTTP: прямой доступ (Direct access)."
+} else {
+    Write-Host "ВНИМАНИЕ — нестандартный WinHTTP прокси:" -ForegroundColor Yellow
+    Write-Host $winHttpRaw -ForegroundColor Yellow
+    if ($isAdmin) {
+        Write-Host "Сбрасываю WinHTTP в direct (netsh winhttp reset proxy)..." -ForegroundColor Yellow
+        netsh winhttp reset proxy | Out-Null
+    }
+}
+
+$hostsFile = Join-Path $env:SystemRoot "System32\drivers\etc\hosts"
+if (Test-Path $hostsFile) {
+    $hostHits = Get-Content -Path $hostsFile -ErrorAction SilentlyContinue | Where-Object {
+        $_ -and ($_.Trim() -notmatch '^#') -and ($_ -match 'google|antigravity')
+    }
+    if ($hostHits) {
+        Write-Host "ВНИМАНИЕ — найдены записи в hosts для google/antigravity:" -ForegroundColor Yellow
+        $hostHits | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+    } else {
+        Write-Host "Файл hosts: записей для google/antigravity нет."
+    }
+}
+
+$dnsRecords = Resolve-DnsName -Name "oauth2.googleapis.com" -ErrorAction SilentlyContinue | Where-Object { $_.Type -in @("A", "AAAA") }
+if ($dnsRecords) {
+    foreach ($rec in $dnsRecords) {
+        $ip = $rec.IPAddress
+        $note = ""
+        if ($ip -like "198.18.*") { $note = " [FakeIP!]" }
+        elseif ($rec.Type -eq "AAAA") { $note = " [IPv6]" }
+        Write-Host "DNS ($($rec.Type)) oauth2.googleapis.com -> $ip$note"
+    }
+} else {
+    Write-Host "DNS: не удалось разрешить oauth2.googleapis.com" -ForegroundColor Yellow
+}
+
+Write-Host "=== 3. Тест доступа к Google OAuth (норма = 400) ===" -ForegroundColor Cyan
 $codeViaHttp = -1
 if ($httpAlive) {
     $codeViaHttp = Test-GoogleOAuth -ProxyUrl $HttpProxyUrl
-    Write-Host "Через HTTP-прокси ${HttpProxyUrl}: код $codeViaHttp"
+    Write-Host "PowerShell через HTTP ${HttpProxyUrl}: код $codeViaHttp"
+    $curlHttp = Test-CurlOAuth -ProxyUrl $HttpProxyUrl
+    if ($curlHttp) { Write-Host "curl.exe через HTTP ${HttpProxyUrl}: $curlHttp" }
 }
 
 $codeDirect = Test-GoogleOAuth -BypassProxy
-Write-Host "Напрямую / через TUN: код $codeDirect"
+Write-Host "PowerShell напрямую / через TUN: код $codeDirect"
+$curlDirect4 = Test-CurlOAuth -IPv4Only
+if ($curlDirect4) { Write-Host "curl.exe IPv4 напрямую / через TUN: $curlDirect4" }
 
-Write-Host "=== 5. Выбор рабочего сетевого режима ===" -ForegroundColor Cyan
+Write-Host "=== 4. Выбор рабочего сетевого режима ===" -ForegroundColor Cyan
 $mode = "broken"
 $settingsJson = "{}"
 
@@ -230,7 +405,7 @@ if ($codeViaHttp -eq 400) {
     $settingsJson = "{}"
 }
 
-Write-Host "=== 6. Чистое удаление Antigravity и кэша ===" -ForegroundColor Cyan
+Write-Host "=== 5. Чистое удаление Antigravity и кэша ===" -ForegroundColor Cyan
 $uninstaller = Join-Path $InstallDir "unins000.exe"
 if (Test-Path $uninstaller) {
     Write-Host "Запуск штатного деинсталлятора..."
@@ -251,7 +426,7 @@ foreach ($path in $pathsToClean) {
     }
 }
 
-Write-Host "=== 7. Применение настроек и переменных окружения ===" -ForegroundColor Cyan
+Write-Host "=== 6. Применение настроек и переменных окружения ===" -ForegroundColor Cyan
 Write-SettingsFile -Path $SettingsPath -JsonContent $settingsJson
 
 switch ($mode) {
@@ -292,12 +467,43 @@ switch ($mode) {
 
 Broadcast-EnvironmentChange
 
-Write-Host "=== 8. Установка официального Antigravity ===" -ForegroundColor Cyan
-if (Get-Command winget -ErrorAction SilentlyContinue) {
-    Write-Host "Установка Google.Antigravity через winget..."
-    winget install --id Google.Antigravity -e --force --disable-interactivity --accept-package-agreements --accept-source-agreements
-} else {
-    Write-Host "winget не найден, перехожу к ручной загрузке..." -ForegroundColor Yellow
+Write-Host "=== 7. Скачивание и установка официального Antigravity (winget не нужен) ===" -ForegroundColor Cyan
+$procArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$arch = if ($procArch -eq "ARM64") { "arm64" } else { "x64" }
+
+$downloadProxy = if ($mode -eq "http") { $HttpProxyUrl } else { $null }
+$installerUrl = Get-OfficialInstallerUrl -Arch $arch -ProxyUrl $downloadProxy
+$setupPath = Join-Path $env:TEMP "Antigravity-Setup.exe"
+
+$downloaded = $false
+try {
+    Write-Host "Скачиваю официальный установщик: $installerUrl"
+    $dlParams = @{
+        Uri             = $installerUrl
+        OutFile         = $setupPath
+        UseBasicParsing = $true
+        TimeoutSec      = 300
+    }
+    if ($downloadProxy) { $dlParams["Proxy"] = $downloadProxy }
+    Invoke-WebRequest @dlParams
+    if ((Test-Path $setupPath) -and ((Get-Item $setupPath).Length -gt 10MB)) {
+        $downloaded = $true
+    }
+} catch {
+    Write-Host "Не удалось скачать напрямую: $($_.Exception.Message)" -ForegroundColor Yellow
+}
+
+if ($downloaded) {
+    Write-Host "Устанавливаю Antigravity (тихий режим)..."
+    Start-Process -FilePath $setupPath -ArgumentList "/S" -Wait
+    Remove-Item -Path $setupPath -Force -ErrorAction SilentlyContinue
+}
+
+if (-not (Test-Path $AntigravityExe)) {
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Host "Пробую запасную установку через winget..." -ForegroundColor Yellow
+        winget install --id Google.Antigravity -e --force --disable-interactivity --accept-package-agreements --accept-source-agreements
+    }
 }
 
 if (-not (Test-Path $AntigravityExe)) {
@@ -306,7 +512,7 @@ if (-not (Test-Path $AntigravityExe)) {
     Read-Host "Скачайте и установите Antigravity, затем нажмите Enter для продолжения"
 }
 
-Write-Host "=== 9. Финализация и запуск Antigravity ===" -ForegroundColor Cyan
+Write-Host "=== 8. Финализация и запуск Antigravity ===" -ForegroundColor Cyan
 Write-SettingsFile -Path $SettingsPath -JsonContent $settingsJson
 
 if (Test-Path $AntigravityExe) {
